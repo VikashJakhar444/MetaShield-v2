@@ -280,9 +280,10 @@ async function bootPythonEngine() {
 
 async function jsSanitizeFallback(file) {
     const type = file.type || '';
-    
+    const isImage = type.startsWith('image/') || /\.(jpe?g|png|gif|webp|bmp|tiff?)$/i.test(file.name || '');
+
     // Image fallback via Canvas (strips all metadata)
-    if (type.startsWith('image/')) {
+    if (isImage) {
         return new Promise((resolve, reject) => {
             const img = new Image();
             const url = URL.createObjectURL(file);
@@ -292,20 +293,25 @@ async function jsSanitizeFallback(file) {
                 canvas.height = img.height;
                 const ctx = canvas.getContext('2d');
                 ctx.drawImage(img, 0, 0);
+                const outMime = type === 'image/jpeg' || /\.jpe?g$/i.test(file.name || '') ? 'image/jpeg' : 'image/png';
                 canvas.toBlob((blob) => {
                     URL.revokeObjectURL(url);
                     if (blob) resolve(blob);
                     else reject(new Error('Canvas blob failed'));
-                }, type === 'image/jpeg' ? 'image/jpeg' : 'image/png', 0.95);
+                }, outMime, 0.95);
             };
             img.onerror = () => reject(new Error('Image load failed'));
             img.src = url;
         });
     }
-    
-    // For other types, return raw buffer (OS-level metadata already stripped by Blob reconstruction)
-    const buffer = await file.arrayBuffer();
-    return new Blob([buffer], { type: type });
+
+    // Non-image: JS engine cannot strip embedded metadata — refuse instead of returning unchanged bytes
+    const booting = !State.pyodideReady && !State.pyodideError;
+    throw new Error(
+        booting
+            ? 'Python kernel still loading (takes ~2 min on first visit) — file left UNCHANGED. Retry shortly.'
+            : 'JS fallback cannot sanitize "' + (file.name || 'this file') + '" (' + (type || 'unknown type') + '). Python kernel required — file left UNCHANGED.'
+    );
 }
 
 // ╔═══════════════════════════════════════════════════════════╗
@@ -588,37 +594,52 @@ async function executeSanitization() {
 }
 
 async function sanitizeFile(file) {
+    // Wait for Python kernel if still booting (can take ~2 min on first load)
+    if (!State.pyodideReady && !State.pyodideError) {
+        console.log('[MetaShield] Kernel still booting — waiting before sanitize...');
+        let waited = 0;
+        while (!State.pyodideReady && !State.pyodideError && waited < 120000) {
+            await new Promise(r => setTimeout(r, 500));
+            waited += 500;
+        }
+    }
+
     // Try Python engine first
     if (State.pyodideReady) {
         try {
             const pySanitize = State.pyodide.globals.get('python_sanitize');
             const uint8 = new Uint8Array(await file.arrayBuffer());
             const pyResult = pySanitize(uint8, file.type || '', file.name || '');
-            
+
             // Extract logs and file data from the proxy tuple
             const logsJson = pyResult.get(0);
             const sanitizedData = pyResult.get(1);
-            
+
             // Parse and log audit data
             const auditData = JSON.parse(logsJson);
             console.log('[MetaShield] Sanitization Audit Log:', auditData);
-            
+
             // Create blob directly from the native js.Uint8Array
             const blob = new Blob([sanitizedData], { type: file.type });
             pyResult.destroy();
-            
-            return {
-                blob: blob,
-                success: auditData.success,
-                log: auditData.log,
-                size: auditData.size
-            };
+
+            if (auditData.success) {
+                return {
+                    blob: blob,
+                    success: true,
+                    log: auditData.log,
+                    size: auditData.size
+                };
+            }
+
+            // Kernel has no sanitizer for this format — fall through to JS engine
+            console.warn('[MetaShield] Kernel has no sanitizer for this format, trying JS fallback');
         } catch (err) {
             console.error('Python sanitization failed, falling back:', err);
             await logTerminal(DOM.termSanitize, `Python engine error: ${err.message}`, 'warn', 100);
         }
     }
-    
+
     // Fallback to JS engine
     await logTerminal(DOM.termSanitize, 'Using JavaScript fallback engine...', 'warn', 100);
     const blob = await jsSanitizeFallback(file);
